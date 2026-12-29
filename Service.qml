@@ -56,6 +56,15 @@ Item {
   property bool _queuedFetch: false
   property bool _didInitialRefresh: false
 
+  readonly property int resolveTimeoutMs: 5000
+  readonly property int statusCachedTimeoutMs: 10000
+  readonly property int statusRefreshTimeoutMs: 30000
+  readonly property int statusFetchTimeoutMs: 90000
+  readonly property int detailsTimeoutMs: 15000
+  readonly property int pullTimeoutMs: 60000
+  readonly property int keepFreshTimeoutMs: 15000
+  readonly property int updateAllTimeoutMs: 120000
+
   readonly property bool autoFetchEnabled: boolSetting("autoFetch", true)
   readonly property int refreshOverrideSec: intSetting("refreshIntervalSec", 0, 0, 3600)
   readonly property int effectiveLocalRefreshSec: refreshOverrideSec > 0
@@ -102,7 +111,7 @@ Item {
     var envCli = String(Quickshell.env("GIT_REPO_TRACKER_CLI") || "").trim()
     var configuredApp = String(setting("appPath", "") || "").trim()
     var envApp = String(Quickshell.env("GIT_REPO_TRACKER_APP") || "").trim()
-    resolveProc.command = [
+    resolveProc.start([
       "bash", "-c",
       'find_bin() { ' +
         'for c in "$1" "$2" "$HOME/.local/bin/$3" "$(command -v "$3" 2>/dev/null)"; do ' +
@@ -113,8 +122,7 @@ Item {
       'find_bin "$3" "$4" "git-repo-tracker"',
       "resolve",
       configuredCli, envCli, configuredApp, envApp
-    ]
-    resolveProc.running = true
+    ], root.resolveTimeoutMs)
   }
 
   function requestStatus(withRefresh, withFetch) {
@@ -131,9 +139,11 @@ Item {
     var args = [cliPath, "status", "--json"]
     if (withRefresh || withFetch) args.push("--refresh")
     if (withFetch) args.push("--fetch")
+    var timeoutMs = withFetch
+      ? root.statusFetchTimeoutMs
+      : (withRefresh ? root.statusRefreshTimeoutMs : root.statusCachedTimeoutMs)
     refreshing = true
-    statusProc.command = args
-    statusProc.running = true
+    statusProc.start(args, timeoutMs)
   }
 
   function refresh(withFetch) {
@@ -176,7 +186,7 @@ Item {
   }
 
   function pruneDetails(liveRepos) {
-    var live = {}
+    var live = Object.create(null)
     for (var i = 0; i < liveRepos.length; i++) live[liveRepos[i].path] = true
     var next = {}
     var changed = false
@@ -210,8 +220,7 @@ Item {
 
   function startDetailFetch(path) {
     _activeDetailPath = path
-    detailsProc.command = [cliPath, "details", path]
-    detailsProc.running = true
+    detailsProc.start([cliPath, "details", path], root.detailsTimeoutMs)
   }
 
   function setDetailState(path, stateObj) {
@@ -247,24 +256,21 @@ Item {
 
   function startPull(path) {
     _activePullPath = path
-    pullProc.command = [cliPath, "pull", path]
-    pullProc.running = true
+    pullProc.start([cliPath, "pull", path], root.pullTimeoutMs)
   }
 
   function toggleKeepFresh(path) {
     if (!cliInstalled || !path || keepFreshProc.running) return
     lastError = ""
     _activeKeepFreshPath = path
-    keepFreshProc.command = [cliPath, "keep-fresh", "--json", path, "toggle"]
-    keepFreshProc.running = true
+    keepFreshProc.start([cliPath, "keep-fresh", "--json", path, "toggle"], root.keepFreshTimeoutMs)
   }
 
   function updateAll() {
     if (!cliInstalled || updatingAll || updateAllProc.running) return
     lastError = ""
     updatingAll = true
-    updateAllProc.command = [cliPath, "update-all", "--json"]
-    updateAllProc.running = true
+    updateAllProc.start([cliPath, "update-all", "--json"], root.updateAllTimeoutMs)
   }
 
   function openRepo(path) {
@@ -368,12 +374,23 @@ Item {
     onTriggered: root.actionStatus = ""
   }
 
-  Process {
+  BoundedProcess {
     id: resolveProc
-    running: false
-    stdout: StdioCollector { id: resolveStdout; waitForEnd: true }
-    onExited: {
-      var lines = String(resolveStdout.text || "").split("\n")
+    maxStdoutChars: Model.MAX_RESOLVE_BYTES
+    maxStderrChars: Model.MAX_STDERR_CHARS
+    timeoutMs: root.resolveTimeoutMs
+    onCompleted: function(ok, exitCode, out, err, failureReason) {
+      if (!ok) {
+        root.cliChecked = true
+        root.loading = false
+        if (failureReason === "timeout") {
+          root.lastError = root.tr("error.resolveTimeout", "Binary lookup timed out")
+        } else {
+          root.lastError = Model.clampString(err.trim() || root.tr("error.resolveFailed", "Binary lookup failed"), 180)
+        }
+        return
+      }
+      var lines = String(out || "").split("\n")
       root.cliPath = String(lines[0] || "").trim()
       root.appPath = String(lines[1] || "").trim()
       root.cliChecked = true
@@ -386,21 +403,37 @@ Item {
     }
   }
 
-  Process {
+  BoundedProcess {
     id: statusProc
-    running: false
-    stdout: StdioCollector { id: statusStdout; waitForEnd: true }
-    stderr: StdioCollector { id: statusStderr; waitForEnd: true }
-    onExited: function(exitCode) {
+    maxStdoutChars: Model.MAX_STATUS_BYTES
+    maxStderrChars: Model.MAX_STDERR_CHARS
+    timeoutMs: root.statusRefreshTimeoutMs
+    onCompleted: function(ok, exitCode, out, err, failureReason) {
       root.refreshing = false
-      var out = String(statusStdout.text || "")
-      var err = String(statusStderr.text || "").trim()
-      if (exitCode === 0) {
+      var trimmedErr = String(err || "").trim()
+      if (ok) {
         root.applyStatus(out)
+      } else if (failureReason === "timeout") {
+        root.loading = false
+        root.lastError = root.tr("error.statusTimeout", "Status command timed out")
+      } else if (failureReason === "tooLarge") {
+        root.loading = false
+        root.lastError = root.tr("error.statusTooLarge", "Status output exceeded size limit")
+      } else if (failureReason === "startFailed") {
+        root.loading = false
+        root.lastError = root.tr("error.statusStartFailed", "Failed to start git-repo-tracker-cli")
       } else {
         root.loading = false
-        root.lastError = Model.clampString(err || root.tr("error.statusFailed", "Status command failed"), 180)
+        root.lastError = Model.clampString(trimmedErr || root.tr("error.statusFailed", "Status command failed"), 180)
       }
+
+      if (failureReason !== "") {
+        root._queuedStatus = false
+        root._queuedRefresh = false
+        root._queuedFetch = false
+        return
+      }
+
       if (root._queuedStatus) {
         var r = root._queuedRefresh
         var f = root._queuedFetch
@@ -412,25 +445,27 @@ Item {
     }
   }
 
-  Process {
+  BoundedProcess {
     id: detailsProc
-    running: false
-    stdout: StdioCollector { id: detailsStdout; waitForEnd: true }
-    stderr: StdioCollector { id: detailsStderr; waitForEnd: true }
-    onExited: function(exitCode) {
+    maxStdoutChars: Model.MAX_DETAILS_BYTES
+    maxStderrChars: Model.MAX_STDERR_CHARS
+    timeoutMs: root.detailsTimeoutMs
+    onCompleted: function(ok, exitCode, out, err, failureReason) {
       var path = root._activeDetailPath
       root._activeDetailPath = ""
-      var out = String(detailsStdout.text || "")
-      var err = String(detailsStderr.text || "").trim()
+      var trimmedErr = String(err || "").trim()
       if (path !== "") {
-        var parsed = exitCode === 0 ? Model.parseDetails(out) : null
+        var parsed = ok ? Model.parseDetails(out) : null
         if (parsed) {
           root.setDetailState(path, { loading: false, detail: parsed, error: "" })
         } else {
+          var detailErr = trimmedErr || root.tr("detail.loadFailed", "Failed to load details")
+          if (failureReason === "timeout") detailErr = root.tr("detail.timeout", "Loading commit details timed out")
+          else if (failureReason === "tooLarge") detailErr = root.tr("detail.tooLarge", "Commit details exceeded size limit")
           root.setDetailState(path, {
             loading: false,
             detail: null,
-            error: Model.clampString(err || root.tr("detail.loadFailed", "Failed to load details"), 180)
+            error: Model.clampString(detailErr, 180)
           })
         }
       }
@@ -442,18 +477,25 @@ Item {
     }
   }
 
-  Process {
+  BoundedProcess {
     id: pullProc
-    running: false
-    stdout: StdioCollector { id: pullStdout; waitForEnd: true }
-    stderr: StdioCollector { id: pullStderr; waitForEnd: true }
-    onExited: function(exitCode) {
+    maxStdoutChars: Model.MAX_ACTION_OUTPUT_CHARS
+    maxStderrChars: Model.MAX_STDERR_CHARS
+    abortOnStdoutOverflow: false
+    timeoutMs: root.pullTimeoutMs
+    onCompleted: function(ok, exitCode, out, err, failureReason) {
       var path = root._activePullPath
       root._activePullPath = ""
       if (path !== "") root.setPulling(path, false)
-      var err = String(pullStderr.text || pullStdout.text || "").trim()
-      if (exitCode !== 0 && err !== "") {
-        root.lastError = Model.clampString(root.tr("error.pullFailed", "Pull failed: %1").replace("%1", err), 200)
+      if (failureReason === "timeout") {
+        root.lastError = root.tr("error.pullTimeout", "Pull timed out")
+      } else if (failureReason === "startFailed") {
+        root.lastError = root.tr("error.statusStartFailed", "Failed to start git-repo-tracker-cli")
+      } else if (!ok) {
+        var pullErr = String(err || out || "").trim()
+        if (pullErr !== "") {
+          root.lastError = Model.clampString(root.tr("error.pullFailed", "Pull failed: %1").replace("%1", pullErr), 200)
+        }
       }
       if (root._pullQueue.length > 0) {
         var next = root._pullQueue.shift()
@@ -464,47 +506,61 @@ Item {
     }
   }
 
-  Process {
+  BoundedProcess {
     id: keepFreshProc
-    running: false
-    stdout: StdioCollector { id: keepFreshStdout; waitForEnd: true }
-    stderr: StdioCollector { id: keepFreshStderr; waitForEnd: true }
-    onExited: function(exitCode) {
-      var path = root._activeKeepFreshPath
+    maxStdoutChars: Model.MAX_KEEP_FRESH_BYTES
+    maxStderrChars: Model.MAX_STDERR_CHARS
+    timeoutMs: root.keepFreshTimeoutMs
+    onCompleted: function(ok, exitCode, out, err, failureReason) {
       root._activeKeepFreshPath = ""
-      if (exitCode !== 0) {
-        var err = String(keepFreshStderr.text || keepFreshStdout.text || "").trim()
-        root.lastError = Model.clampString(root.tr("error.keepFreshFailed", "Keep-fresh toggle failed: %1").replace("%1", err), 200)
+      if (failureReason === "timeout") {
+        root.lastError = root.tr("error.keepFreshTimeout", "Keep-fresh toggle timed out")
         return
       }
-      var enabled = false
-      try {
-        var doc = JSON.parse(String(keepFreshStdout.text || "{}"))
-        enabled = doc.keepFresh === true
-      } catch (e) {}
-      root.requestStatus(false, enabled && root.autoFetchEnabled)
+      if (failureReason === "tooLarge") {
+        root.lastError = root.tr("error.keepFreshTooLarge", "Keep-fresh output exceeded size limit")
+        return
+      }
+      if (failureReason === "startFailed") {
+        root.lastError = root.tr("error.statusStartFailed", "Failed to start git-repo-tracker-cli")
+        return
+      }
+      if (!ok) {
+        var kfErr = String(err || out || "").trim() || String(exitCode)
+        root.lastError = Model.clampString(root.tr("error.keepFreshFailed", "Keep-fresh toggle failed: %1").replace("%1", kfErr), 200)
+        return
+      }
+      var parsed = Model.parseKeepFresh(out)
+      root.requestStatus(false, parsed.ok && parsed.keepFresh && root.autoFetchEnabled)
     }
   }
 
-  Process {
+  BoundedProcess {
     id: updateAllProc
-    running: false
-    stdout: StdioCollector { id: updateAllStdout; waitForEnd: true }
-    stderr: StdioCollector { id: updateAllStderr; waitForEnd: true }
-    onExited: function(exitCode) {
+    maxStdoutChars: Model.MAX_UPDATE_ALL_BYTES
+    maxStderrChars: Model.MAX_STDERR_CHARS
+    timeoutMs: root.updateAllTimeoutMs
+    onCompleted: function(ok, exitCode, out, err, failureReason) {
       root.updatingAll = false
-      var out = String(updateAllStdout.text || "")
-      var err = String(updateAllStderr.text || "").trim()
-      var summary = Model.formatUpdateAllSummary(
-        exitCode === 0,
-        out,
-        err,
-        function(k, fb) { return root.tr(k, fb) },
-        function(k, n, one, other) { return root.tn(k, n, one, other) },
-        function(v) { return Commons.I18n.formatNumber(v) }
-      )
+      var summary = ""
+      if (failureReason === "timeout") {
+        summary = root.tr("notify.updateTimeout", "Update all timed out")
+      } else if (failureReason === "tooLarge") {
+        summary = root.tr("notify.updateTooLarge", "Update all output exceeded size limit")
+      } else if (failureReason === "startFailed") {
+        summary = root.tr("error.statusStartFailed", "Failed to start git-repo-tracker-cli")
+      } else {
+        summary = Model.formatUpdateAllSummary(
+          ok,
+          out,
+          String(err || "").trim(),
+          function(k, fb) { return root.tr(k, fb) },
+          function(k, n, one, other) { return root.tn(k, n, one, other) },
+          function(v) { return Commons.I18n.formatNumber(v) }
+        )
+      }
       root.showActionStatus(summary)
-      root.sendNotification(summary, exitCode !== 0)
+      root.sendNotification(summary, !ok)
       root.detailsByPath = ({})
       root.requestStatus(true, false)
     }

@@ -1,6 +1,32 @@
-var MAX_STATUS_BYTES = 4 * 1024 * 1024
+var MAX_STATUS_BYTES = 2 * 1024 * 1024
+var MAX_DETAILS_BYTES = 64 * 1024
+var MAX_UPDATE_ALL_BYTES = 256 * 1024
+var MAX_KEEP_FRESH_BYTES = 16 * 1024
+var MAX_RESOLVE_BYTES = 8 * 1024
+var MAX_STDERR_CHARS = 1024
+var MAX_ACTION_OUTPUT_CHARS = 2048
 var MAX_REPOS = 2000
 var MAX_TEXT_LEN = 240
+
+function appendBounded(current, chunk, maxChars) {
+  var base = String(current || "")
+  var piece = String(chunk || "")
+  var limit = maxChars > 0 ? maxChars : MAX_STATUS_BYTES
+  if (base.length + piece.length > limit) {
+    return { text: "", exceeded: true }
+  }
+  return { text: base + piece, exceeded: false }
+}
+
+function appendTruncated(current, chunk, maxChars) {
+  var base = String(current || "")
+  var limit = maxChars > 0 ? maxChars : MAX_STDERR_CHARS
+  if (base.length >= limit) return base
+  var piece = String(chunk || "")
+  if (piece.length === 0) return base
+  var remaining = limit - base.length
+  return base + (piece.length > remaining ? piece.slice(0, remaining) : piece)
+}
 
 function clampString(value, maxLen) {
   var limit = maxLen > 0 ? maxLen : MAX_TEXT_LEN
@@ -89,13 +115,13 @@ function normalizeRoot(raw) {
 
 function parseStatus(raw) {
   var text = String(raw || "")
-  if (text.trim() === "") return defaultStatus()
   if (text.length > MAX_STATUS_BYTES) {
     var oversized = defaultStatus()
     oversized.ok = false
     oversized.error = "Status output exceeded size limit"
     return oversized
   }
+  if (text.trim() === "") return defaultStatus()
   try {
     var parsed = JSON.parse(text)
     if (!parsed || typeof parsed !== "object") {
@@ -143,8 +169,10 @@ function parseStatus(raw) {
 }
 
 function parseDetails(raw) {
-  var text = String(raw || "").trim()
-  if (text === "" || text.length > 65536) return null
+  var rawText = String(raw || "")
+  if (rawText.length > MAX_DETAILS_BYTES) return null
+  var text = rawText.trim()
+  if (text === "") return null
   try {
     var d = JSON.parse(text)
     if (!d || typeof d !== "object") return null
@@ -163,9 +191,25 @@ function parseDetails(raw) {
   }
 }
 
+function parseKeepFresh(raw) {
+  var rawText = String(raw || "")
+  if (rawText.length > MAX_KEEP_FRESH_BYTES) return { ok: false, keepFresh: false }
+  var text = rawText.trim()
+  if (text === "") return { ok: false, keepFresh: false }
+  try {
+    var doc = JSON.parse(text)
+    if (!doc || typeof doc !== "object") return { ok: false, keepFresh: false }
+    return { ok: true, keepFresh: doc.keepFresh === true }
+  } catch (e) {
+    return { ok: false, keepFresh: false }
+  }
+}
+
 function parseUpdateAll(raw) {
-  var text = String(raw || "").trim()
-  if (text === "" || text.length > 262144) return null
+  var rawText = String(raw || "")
+  if (rawText.length > MAX_UPDATE_ALL_BYTES) return null
+  var text = rawText.trim()
+  if (text === "") return null
   try {
     var doc = JSON.parse(text)
     if (!doc || typeof doc !== "object") return null
@@ -274,9 +318,9 @@ function groupRepos(repos, roots, options) {
     return collapseHome(dirname(repoPath), homeDir)
   }
 
-  var buckets = {}
+  var buckets = Object.create(null)
   var order = []
-  var seen = {}
+  var seen = Object.create(null)
   for (var ci = 0; ci < configured.length; ci++) {
     var display = configured[ci].path || collapseHome(configured[ci].expanded, homeDir)
     if (display && !seen[display]) {
@@ -426,12 +470,22 @@ function notificationBody(value) {
 
 if (typeof module !== "undefined") {
   module.exports = {
+    MAX_STATUS_BYTES: MAX_STATUS_BYTES,
+    MAX_DETAILS_BYTES: MAX_DETAILS_BYTES,
+    MAX_UPDATE_ALL_BYTES: MAX_UPDATE_ALL_BYTES,
+    MAX_KEEP_FRESH_BYTES: MAX_KEEP_FRESH_BYTES,
+    MAX_RESOLVE_BYTES: MAX_RESOLVE_BYTES,
+    MAX_STDERR_CHARS: MAX_STDERR_CHARS,
+    MAX_ACTION_OUTPUT_CHARS: MAX_ACTION_OUTPUT_CHARS,
+    appendBounded: appendBounded,
+    appendTruncated: appendTruncated,
     clampString: clampString,
     plainText: plainText,
     clampInt: clampInt,
     defaultStatus: defaultStatus,
     parseStatus: parseStatus,
     parseDetails: parseDetails,
+    parseKeepFresh: parseKeepFresh,
     parseUpdateAll: parseUpdateAll,
     basename: basename,
     dirname: dirname,

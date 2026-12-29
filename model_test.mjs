@@ -161,3 +161,57 @@ test("formatBadgeCount and relativeTime format edge cases cleanly", () => {
   assert.equal(Model.relativeTime("2026-12-26T12:00:00Z", now), "2d ago");
   assert.equal(Model.relativeTime("2026-12-01T12:00:00Z", now), "2026-12-01");
 });
+
+test("appendBounded enforces incremental chunk size cap and clears buffer on overflow", () => {
+  let step = Model.appendBounded("", "hello", 10);
+  assert.deepEqual(step, { text: "hello", exceeded: false });
+
+  step = Model.appendBounded(step.text, "world", 10);
+  assert.deepEqual(step, { text: "helloworld", exceeded: false });
+
+  const overflow = Model.appendBounded(step.text, "!", 10);
+  assert.deepEqual(overflow, { text: "", exceeded: true });
+
+  const singleTooBig = Model.appendBounded("", "a".repeat(11), 10);
+  assert.deepEqual(singleTooBig, { text: "", exceeded: true });
+});
+
+test("appendTruncated retains bounded prefix without growing beyond limit", () => {
+  let err = "";
+  err = Model.appendTruncated(err, "first-", 10);
+  assert.equal(err, "first-");
+  err = Model.appendTruncated(err, "second-third", 10);
+  assert.equal(err, "first-seco");
+  err = Model.appendTruncated(err, "ignored", 10);
+  assert.equal(err, "first-seco");
+});
+
+test("parseStatus and parseKeepFresh enforce exported byte limits", () => {
+  const huge = " ".repeat(Model.MAX_STATUS_BYTES + 1);
+  const oversized = Model.parseStatus(huge);
+  assert.equal(oversized.ok, false);
+
+  assert.deepEqual(Model.parseKeepFresh('{"keepFresh":true}'), { ok: true, keepFresh: true });
+  assert.deepEqual(Model.parseKeepFresh('{"keepFresh":false}'), { ok: true, keepFresh: false });
+  assert.deepEqual(Model.parseKeepFresh("x".repeat(Model.MAX_KEEP_FRESH_BYTES + 1)), {
+    ok: false,
+    keepFresh: false,
+  });
+});
+
+test("groupRepos safely handles prototype property names as roots or repo directories", () => {
+  const groups = Model.groupRepos(
+    [
+      { path: "/tmp/constructor/repo", name: "constructor", branch: "main", behind: 0 },
+      { path: "/tmp/toString/app", name: "toString", branch: "main", behind: 1 },
+    ],
+    [
+      { path: "constructor", expanded: "/tmp/constructor" },
+      { path: "toString", expanded: "/tmp/toString" },
+    ]
+  );
+  assert.deepEqual(
+    groups.map((g) => g.name),
+    ["constructor", "toString"]
+  );
+});
